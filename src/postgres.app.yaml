@@ -15,29 +15,56 @@ data:
 ---
 
 apiVersion: v1
-kind: PersistentVolumeClaim
+kind: ConfigMap
 metadata:
-  name: postgres-pvc
+  name: postgres-db-config
+  labels:
+    app: postgres
+    tier: backend
+    environment: production
+    project: myproject
+data:
+  postgresql.conf: |
+    # Production PostgreSQL Configuration
+    # Memory settings
+    shared_buffers = 256MB
+    effective_cache_size = 1GB
+    work_mem = 4MB
+    maintenance_work_mem = 64MB
+    
+    # Checkpoint settings
+    checkpoint_completion_target = 0.9
+    wal_buffers = 16MB
+    
+    # Connection settings
+    max_connections = 100
+    
+    # Logging
+    log_destination = 'stderr'
+    logging_collector = on
+    log_directory = 'log'
+    log_filename = 'postgresql-%Y-%m-%d_%H%M%S.log'
+    log_statement = 'mod'
+    log_min_duration_statement = 1000
+    
+    # Performance
+    random_page_cost = 1.1
+    effective_io_concurrency = 200
+
+---
+
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: postgres-statefulset
   labels:
     app: postgres
     tier: backend
     environment: production
     project: myproject
 spec:
-  accessModes:
-    - ReadWriteOnce
-  resources:
-    requests:
-      storage: 50Gi
-
----
-
-apiVersion: apps/v1
-kind: Deployment
-metadata:
-  name: postgres-deployment
-spec:
-  replicas: 1 # For a single instance, use 1. For a cluster, consider StatefulSets.
+  serviceName: postgres-headless-service
+  replicas: 1
   selector:
     matchLabels:
       app: postgres
@@ -52,9 +79,13 @@ spec:
         environment: production
         project: myproject
     spec:
+      securityContext:
+        runAsUser: 999
+        runAsGroup: 999
+        fsGroup: 999
       containers:
         - name: postgres
-          image: postgres:16 # Use a specific PostgreSQL version
+          image: postgres:16.4 # Use specific patch version for production
           env:
             - name: POSTGRES_DB
               valueFrom:
@@ -80,13 +111,14 @@ spec:
               value: "/var/lib/postgresql/data/pgdata"
           ports:
             - containerPort: 5432
+              name: postgres
           resources:
             requests:
-              memory: "256Mi"
-              cpu: "250m"
-            limits:
               memory: "512Mi"
               cpu: "500m"
+            limits:
+              memory: "2Gi"
+              cpu: "1000m"
           livenessProbe:
             exec:
               command:
@@ -113,11 +145,53 @@ spec:
             failureThreshold: 3
           volumeMounts:
             - name: postgres-storage
-              mountPath: /var/lib/postgresql/data # Default data directory
+              mountPath: /var/lib/postgresql/data
+            - name: postgres-db-config
+              mountPath: /etc/postgresql/postgresql.conf
+              subPath: postgresql.conf
+              readOnly: true
       volumes:
-        - name: postgres-storage
-          persistentVolumeClaim:
-            claimName: postgres-pvc
+        - name: postgres-db-config
+          configMap:
+            name: postgres-db-config
+  volumeClaimTemplates:
+    - metadata:
+        name: postgres-storage
+        labels:
+          app: postgres
+          tier: backend
+          environment: production
+          project: myproject
+      spec:
+        accessModes: ["ReadWriteOnce"]
+        storageClassName: "fast-ssd"  # Use appropriate storage class for production
+        resources:
+          requests:
+            storage: 100Gi  # Increased storage for production
+
+---
+
+apiVersion: v1
+kind: Service
+metadata:
+  name: postgres-headless-service
+  labels:
+    app: postgres
+    tier: backend
+    environment: production
+    project: myproject
+spec:
+  clusterIP: None
+  selector:
+    app: postgres
+    tier: backend
+    environment: production
+    project: myproject
+  ports:
+    - protocol: TCP
+      port: 5432
+      targetPort: 5432
+      name: postgres
 
 ---
 
@@ -131,7 +205,7 @@ metadata:
     environment: production
     project: myproject
 spec:
-  type: NodePort
+  type: ClusterIP
   selector:
     app: postgres
     tier: backend
@@ -141,7 +215,105 @@ spec:
     - protocol: TCP
       port: 5432
       targetPort: 5432
-      nodePort: 30432  # External port accessible from local network
+      name: postgres
+
+---
+
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: postgres-backup-config
+  labels:
+    app: postgres
+    tier: backend
+    environment: production
+    project: myproject
+data:
+  backup-script.sh: |
+    #!/bin/bash
+    set -e
+    TIMESTAMP=$(date +%Y%m%d_%H%M%S)
+    BACKUP_FILE="/backup/postgres_backup_${TIMESTAMP}.sql"
+    
+    echo "Starting backup at $(date)"
+    pg_dump -h postgres-service -U $POSTGRES_USER -d $POSTGRES_DB > $BACKUP_FILE
+    echo "Backup completed: $BACKUP_FILE"
+    
+    # Keep only last 7 backups
+    find /backup -name "postgres_backup_*.sql" -type f -mtime +7 -delete
+
+---
+
+apiVersion: batch/v1
+kind: CronJob
+metadata:
+  name: postgres-backup
+  labels:
+    app: postgres-backup
+    tier: backend
+    environment: production
+    project: myproject
+spec:
+  schedule: "0 2 * * *"  # Daily at 2 AM
+  jobTemplate:
+    spec:
+      template:
+        spec:
+          restartPolicy: OnFailure
+          containers:
+          - name: postgres-backup
+            image: postgres:16.4
+            command:
+            - /bin/bash
+            - /scripts/backup-script.sh
+            env:
+            - name: POSTGRES_USER
+              valueFrom:
+                configMapKeyRef:
+                  name: postgres-config
+                  key: POSTGRES_USER
+            - name: POSTGRES_DB
+              valueFrom:
+                configMapKeyRef:
+                  name: postgres-config
+                  key: POSTGRES_DB
+            - name: PGPASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: postgres-secret
+                  key: password
+            volumeMounts:
+            - name: backup-scripts
+              mountPath: /scripts
+            - name: backup-storage
+              mountPath: /backup
+          volumes:
+          - name: backup-scripts
+            configMap:
+              name: postgres-backup-config
+              defaultMode: 0755
+          - name: backup-storage
+            persistentVolumeClaim:
+              claimName: postgres-backup-pvc
+
+---
+
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: postgres-backup-pvc
+  labels:
+    app: postgres-backup
+    tier: backend
+    environment: production
+    project: myproject
+spec:
+  accessModes:
+    - ReadWriteOnce
+  storageClassName: "standard"
+  resources:
+    requests:
+      storage: 50Gi
 
 ---
 
