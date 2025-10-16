@@ -125,6 +125,12 @@ spec:
       spec:
         accessModes: ["ReadWriteOnce"]
         storageClassName: "local-storage"
+        selector:
+          matchLabels:
+            app: postgres
+            project: mvp
+            environment: development
+            tier: backend
         resources:
           requests:
             storage: 5Gi
@@ -142,30 +148,6 @@ metadata:
     project: mvp
 spec:
   clusterIP: None
-  selector:
-    app: postgres
-    tier: backend
-    environment: development
-    project: mvp
-  ports:
-    - protocol: TCP
-      port: 5432
-      targetPort: 5432
-      name: postgres
-
----
-apiVersion: v1
-kind: Service
-metadata:
-  name: postgres
-  namespace: doggie-dev
-  labels:
-    app: postgres
-    tier: backend
-    environment: development
-    project: mvp
-spec:
-  type: ClusterIP
   selector:
     app: postgres
     tier: backend
